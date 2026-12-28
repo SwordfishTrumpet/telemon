@@ -2935,17 +2935,21 @@ check_sites() {
         if [[ "$http_code" != "000" ]] && [[ "$url" == https://* ]] && [[ "$check_ssl" == "true" ]] && [[ -n "$ssl_expiry_epoch" ]] && [[ "$ssl_expiry_epoch" != "0" ]]; then
             local now_timestamp
             now_timestamp=$(date +%s)
-            local days_until_expiry=$(( (ssl_expiry_epoch - now_timestamp) / 86400 ))
+            local seconds_until_expiry=$(( ssl_expiry_epoch - now_timestamp ))
             
-            if [[ "$days_until_expiry" -le 0 ]]; then
+            if [[ "$seconds_until_expiry" -le 0 ]]; then
                 # EXPIRED: always CRITICAL (upgrade or same)
                 state="CRITICAL"
                 detail="Site <code>$(html_escape "$url")</code> SSL certificate <b>EXPIRED</b>"
-            elif [[ "$days_until_expiry" -le "$ssl_warn_days" ]]; then
-                # Expiring soon: only upgrade to WARNING if currently OK
+            elif (( seconds_until_expiry <= ssl_warn_days * 86400 )); then
+                # Expiring soon: only upgrade to WARNING if currently OK.
+                # Round positive remaining time up for display, not for classification.
                 if [[ "$state" == "OK" ]]; then
+                    local days_until_expiry=$(( (seconds_until_expiry + 86399) / 86400 ))
+                    local day_unit="days"
+                    [[ "$days_until_expiry" -eq 1 ]] && day_unit="day"
                     state="WARNING"
-                    detail="Site <code>$(html_escape "$url")</code> SSL expires in <b>${days_until_expiry} days</b>"
+                    detail="Site <code>$(html_escape "$url")</code> SSL expires in <b>${days_until_expiry} ${day_unit}</b>"
                 fi
             fi
         fi

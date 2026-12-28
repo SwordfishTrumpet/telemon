@@ -7171,15 +7171,17 @@ test_regression_sites_ssl_port() {
     # shellcheck source=../lib/common.sh
     source "${SCRIPT_DIR}/lib/common.sh" 2>/dev/null || true
     echo ""
-    echo "Testing check_sites SSL port from URL (GH #6)..."
+    echo "Testing check_sites SSL port and expiry boundaries (GH #6, #105)..."
 
-    local fn_file captures openssl_calls stubdir
+    local fn_file captures openssl_calls stubdir actual_state actual_detail
     fn_file=$(mktemp)
     captures=$(mktemp -d)
     openssl_calls="${captures}/openssl_calls"
     stubdir="${captures}/bin"
     mkdir -p "$stubdir"
     awk '/^check_sites\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh" > "$fn_file"
+
+    awk '/^parse_date_to_epoch\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh" >> "$fn_file"
 
     # Fake openssl: records the -connect target and feeds a future cert date
     cat > "$stubdir/openssl" <<'OSSLSTUB'
@@ -7198,7 +7200,7 @@ if [[ "${1:-}" == "s_client" ]]; then
     echo "dummy"
     echo "${pem_dash}END ${pem_kind}${pem_dash}"
 elif [[ "${1:-}" == "x509" ]]; then
-    echo "notAfter=Dec  1 12:00:00 2026 GMT"
+    echo "notAfter=${OSSL_ENDDATE:-Jan 10 12:00:00 2027 GMT}"
 fi
 exit 0
 OSSLSTUB
@@ -7207,7 +7209,15 @@ OSSLSTUB
     log() { :; }
     run_with_timeout() { shift; "$@" 2>/dev/null; }
     curl() { echo "200|0.1|0"; }
-    check_state_change() { :; }
+    check_state_change() { actual_state="$2"; actual_detail="$3"; }
+    # Freeze only the current time; date parsing still exercises the real helper.
+    date() {
+        if [[ "$#" -eq 1 && "$1" == "+%s" ]]; then
+            echo 1798416000  # Dec 28 00:00:00 2026 GMT
+        else
+            command date "$@"
+        fi
+    }
     is_internal_ip() { return 1; }
 
     # shellcheck disable=SC1090
@@ -7227,8 +7237,29 @@ OSSLSTUB
     grep -q "example.com:443" "$openssl_calls"
     assert_true "SSL port: default port 443 when URL has no port"
 
+    # GH #105: classify using seconds, not truncated days. All HTTPS and curl
+    # calls are stubbed; none of these cases depends on the wall clock.
+    local cert_date expected_state expected_detail
+    while IFS='|' read -r cert_date expected_state expected_detail; do
+        actual_state=""
+        actual_detail=""
+        OSSL_ENDDATE="$cert_date" OSSL_CALLS="$openssl_calls" \
+            CRITICAL_SITES="https://example.com|check_ssl=true|ssl_warn_days=7" \
+            PATH="$stubdir:$PATH" check_sites
+        assert_eq "$expected_state" "$actual_state" "SSL expiry: $cert_date state"
+        assert_contains "$actual_detail" "$expected_detail" "SSL expiry: $cert_date detail"
+    done <<'SSLCASES'
+Dec 27 23:00:00 2026 GMT|CRITICAL|SSL certificate <b>EXPIRED</b>
+Dec 28 00:00:00 2026 GMT|CRITICAL|SSL certificate <b>EXPIRED</b>
+Dec 28 00:00:01 2026 GMT|WARNING|SSL expires in <b>1 day
+Dec 28 12:00:00 2026 GMT|WARNING|SSL expires in <b>1 day
+Jan  4 00:00:00 2027 GMT|WARNING|SSL expires in <b>7 days
+Jan  4 00:00:01 2027 GMT|OK|healthy
+not a date|OK|healthy
+SSLCASES
+
     unset CHECK_TIMEOUT OSSL_CALLS
-    unset -f log run_with_timeout curl check_state_change is_internal_ip check_sites
+    unset -f log run_with_timeout curl check_state_change is_internal_ip check_sites parse_date_to_epoch date
     rm -rf "$fn_file" "$captures"
 }
 
