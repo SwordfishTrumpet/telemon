@@ -3656,10 +3656,9 @@ check_databases() {
             local pg_opts="host=${pg_host} port=${pg_port} user=${pg_user} dbname=${pg_name} connect_timeout=${check_timeout}"
             
             # Test connection - password via env var
-            local pg_result
+            local pg_result pg_exit=0
             pg_result=$(run_with_db_credential "$check_timeout" PGPASSWORD "$pg_pass" \
-                psql "${pg_opts}" -c "SELECT 1" 2>&1)
-            local pg_exit=$?
+                psql "${pg_opts}" -c "SELECT 1" 2>&1) || pg_exit=$?
             
             if [[ $pg_exit -ne 0 ]]; then
                 pg_state="CRITICAL"
@@ -3669,11 +3668,12 @@ check_databases() {
                 pg_detail="PostgreSQL <b>${pg_host}:${pg_port}</b> connection failed: $(html_escape "$safe_error")"
             else
                 # Check replication lag if applicable
-                local repl_lag
+                local repl_lag repl_exit=0
+                # Request a single unaligned value, with no header or row-count
+                # footer. Ignore psqlrc so it cannot change the output format.
                 repl_lag=$(run_with_db_credential "$check_timeout" PGPASSWORD "$pg_pass" \
-                    psql "${pg_opts}" -c "SELECT CASE WHEN pg_is_in_recovery() THEN EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) ELSE 0 END AS lag;" 2>/dev/null \
-                    | tail -1 | tr -d ' ')
-                if [[ -n "$repl_lag" && "$repl_lag" != "0" && "$repl_lag" =~ ^[0-9.]+$ ]]; then
+                    psql -X -t -A "${pg_opts}" -c "SELECT CASE WHEN pg_is_in_recovery() THEN EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) ELSE 0 END AS lag;" 2>/dev/null) || repl_exit=$?
+                if [[ "$repl_exit" -eq 0 && "$repl_lag" != "0" && "$repl_lag" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
                     local repl_lag_int="${repl_lag%.*}"
                     if [[ "$repl_lag_int" -gt 300 ]]; then
                         pg_state="CRITICAL"

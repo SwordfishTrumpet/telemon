@@ -1813,6 +1813,90 @@ test_check_databases_postgres() {
 }
 
 # ---------------------------------------------------------------------------
+# PostgreSQL replication-lag result contract (GH #102)
+# ---------------------------------------------------------------------------
+
+test_regression_postgres_replication_lag() {
+    echo ""
+    echo "Testing PostgreSQL replication lag with the psql output modes (GH #102)..."
+    local tdir
+    tdir=$(mktemp -d)
+    mkdir -p "$tdir/bin"
+
+    # Load the real check and credential/timeout helpers. No database or real
+    # credentials are needed: the fake client reproduces psql's aligned footer
+    # unless BOTH tuples-only and no-align were requested.
+    awk '/^run_with_timeout\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh" > "$tdir/helpers.sh"
+    awk '/^run_with_db_credential\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh" >> "$tdir/helpers.sh"
+    awk '/^check_databases\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh" >> "$tdir/helpers.sh"
+    cat > "$tdir/bin/psql" <<'MOCK'
+#!/usr/bin/env bash
+case "$*" in
+    *"SELECT 1"*)
+        if [[ "$MOCK_CONNECT_FAILED" == 1 ]]; then
+            printf 'connection failed password=fixture-only\n'
+            exit 1
+        fi
+        printf ' ?column?\n----------\n        1\n(1 row)\n'
+        ;;
+    *"pg_is_in_recovery"*)
+        tuples=false
+        noalign=false
+        for arg in "$@"; do
+            case "$arg" in
+                -t|--tuples-only) tuples=true ;;
+                -A|--no-align) noalign=true ;;
+            esac
+        done
+        if [[ "$tuples" == true && "$noalign" == true ]]; then
+            printf '%s\n' "$MOCK_LAG"
+        else
+            printf '    lag\n-----------\n %s\n(1 row)\n' "$MOCK_LAG"
+        fi
+        exit "$MOCK_LAG_EXIT"
+        ;;
+    *) exit 99 ;;
+esac
+MOCK
+    chmod +x "$tdir/bin/psql"
+    cat > "$tdir/runner.sh" <<'RUN'
+set -euo pipefail
+source "$LIB_FILE"
+source "$FN_FILE"
+log() { :; }
+check_state_change() { printf '%s|%s|%s\n' "$1" "$2" "$3"; }
+ENABLE_DATABASE_CHECKS=true CHECK_TIMEOUT=5 DB_CHECK_TIMEOUT=5
+unset DB_MYSQL_HOST DB_REDIS_HOST DB_SQLITE_PATHS
+export PATH="$MOCK_BIN:$PATH"
+check_databases
+RUN
+
+    local lag lag_exit connect_failed state detail output rc name
+    while IFS='|' read -r name lag lag_exit connect_failed state detail; do
+        rc=0
+        output=$(FN_FILE="$tdir/helpers.sh" LIB_FILE="${SCRIPT_DIR}/lib/common.sh"             MOCK_BIN="$tdir/bin" MOCK_LAG="$lag" MOCK_LAG_EXIT="$lag_exit"             MOCK_CONNECT_FAILED="$connect_failed" DB_POSTGRES_HOST="pg.example"             DB_POSTGRES_USER="monitor" DB_POSTGRES_PASS="fixture-only"             bash "$tdir/runner.sh" 2>&1) || rc=$?
+        assert_eq "0" "$rc" "PostgreSQL lag: $name completes under errexit"
+        assert_contains "$output" "postgres_pg.example|$state|PostgreSQL <b>pg.example:5432</b> $detail"             "PostgreSQL lag: $name reports $state and the expected detail"
+    done <<'CASES'
+350-second lag|350.000000|0|0|CRITICAL|replication lag: <b>350s</b>
+60-second boundary|60|0|0|OK|connected, replication lag: 60s
+60.9-second boundary|60.9|0|0|OK|connected, replication lag: 60s
+61-second lag|61|0|0|WARNING|replication lag: <b>61s</b>
+300-second boundary|300|0|0|WARNING|replication lag: <b>300s</b>
+300.9-second boundary|300.9|0|0|WARNING|replication lag: <b>300s</b>
+301-second lag|301|0|0|CRITICAL|replication lag: <b>301s</b>
+primary|0|0|0|OK|connected
+empty lag||0|0|OK|connected
+malformed lag|1.2.3|0|0|OK|connected
+failed lag query|350|1|0|OK|connected
+failed connection|350|0|1|CRITICAL|connection failed: connection failed password=***
+CASES
+    [[ "$output" != *fixture-only* ]]
+    assert_true "PostgreSQL lag: connection error does not expose password"
+    rm -rf "$tdir"
+}
+
+# ---------------------------------------------------------------------------
 # Test Redis Database Check Functionality
 # ---------------------------------------------------------------------------
 
@@ -8706,6 +8790,7 @@ main() {
     test_database_checks
     test_check_databases_mysql
     test_check_databases_postgres
+    test_regression_postgres_replication_lag
     test_check_databases_redis
     test_check_databases_sqlite
     test_dns_record_checks
