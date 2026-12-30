@@ -50,6 +50,9 @@ installation changes behaviour only when it asks to.
 | `ALERT_HYSTERESIS_PCT` | `0` (off) | Deadband in percentage points before an active state clears |
 | `FLAP_MAX_TRANSITIONS` | `8` | Alerts allowed inside `FLAP_WINDOW_SEC` before the key is held |
 | `ALERT_WARNINGS_VIA_DIGEST` | `false` | Batch WARNINGs; `CRITICAL` always sends immediately |
+| `ALERT_ONLY_CRITICAL` | `false` | Suppress every WARNING notification, digest included; state still tracked |
+| `ALERT_NOTIFY_RECOVERY` | `true` | With `false`, suppress the "resolved" message on return to OK |
+| `ALERT_IGNORE_KEYS` | `""` | Space-separated check keys/globs that never notify (state still tracked) |
 
 ### CPU metric
 
@@ -152,7 +155,11 @@ reason and the alerts continued, because the metric was the problem.
 
 - A `CRITICAL` transition is never suppressed by the flap guard, batched by the
   digest, or delayed behind one.
-- Resolutions of `CRITICAL` are announced immediately.
+- Resolutions of `CRITICAL` are announced immediately unless `ALERT_NOTIFY_RECOVERY=false`.
+- `ALERT_ONLY_CRITICAL=true` removes WARNING notifications completely (no
+  immediate message, no digest); state tracking and the status page keep the
+  WARNING so it stays visible. `ALERT_IGNORE_KEYS` silences named keys without
+  hiding them from state.
 - Buffering succeeds or fails; it never silently swallows a `WARNING` that the
   digest later fails to deliver (the entries stay buffered and retry).
 - `reset-state` and `uninstall --full` remove every state sidecar, including the

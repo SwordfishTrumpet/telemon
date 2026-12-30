@@ -1350,6 +1350,8 @@ warn_digest_remove() {
 # Always keeps at least WARN_DIGEST_INTERVAL_SEC between digests.
 flush_warning_digest() {
     [[ "${ALERT_WARNINGS_VIA_DIGEST:-false}" == "true" ]] || return 0
+    # Critical-only deployments never send warnings, digest included.
+    [[ "${ALERT_ONLY_CRITICAL:-false}" == "true" ]] && return 0
     local file="${STATE_FILE}.warndigest"
     [[ -f "$file" ]] || return 0
     local now last=0 entries="" line count=0
@@ -1454,6 +1456,29 @@ check_state_change() {
     fi
     
     if [[ "$should_alert" == "true" ]]; then
+        # Notification filters. State tracking above has already happened, so
+        # the state file / status page stays accurate while the interrupt
+        # channel stays quiet for transitions the operator cannot act on.
+        local suppress_alert=false
+        local ignored_pattern
+        for ignored_pattern in ${ALERT_IGNORE_KEYS:-}; do
+            # Intentional glob matching so keys can be muted as cpu, predict_*
+            # shellcheck disable=SC2254
+            case "$key" in
+                $ignored_pattern) suppress_alert=true; break ;;
+            esac
+        done
+        if [[ "$suppress_alert" == "false" && "${ALERT_ONLY_CRITICAL:-false}" == "true" && "$new_state" == "WARNING" ]]; then
+            suppress_alert=true
+        fi
+        if [[ "$suppress_alert" == "false" && "${ALERT_NOTIFY_RECOVERY:-true}" == "false" && "$new_state" == "OK" ]]; then
+            suppress_alert=true
+        fi
+        if [[ "$suppress_alert" == "true" ]]; then
+            log "DEBUG" "Alert suppressed for ${key}: ${prev_state} -> ${new_state}"
+            return 0
+        fi
+
         # Rate limiting: skip if we alerted for this key within cooldown period.
         # RESOLUTION alerts (state -> OK) are EXEMPT from the cooldown: a
         # recovery that happens within ALERT_COOLDOWN_SEC of the original alert

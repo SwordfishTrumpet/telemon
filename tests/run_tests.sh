@@ -8092,6 +8092,101 @@ test_regression_warning_digest() {
     rm -rf "$fn_file" "$statedir" "$capture"
 }
 
+test_regression_alert_filters() {
+    # Restore shared helpers a previous test may have unset or overridden (#89)
+    local _restore_fn
+    for _restore_fn in log load_telemon_env get_telemon_version portable_stat _cmd_exists sanitize_state_key html_escape strip_html_for_plain_text parse_heartbeat_line get_state_file_variants portable_sha256 is_valid_service_name is_valid_hostname is_safe_path is_path_in_allowed_dirs is_valid_email normalize_host normalize_port _ipv4_component_dec canonical_ipv4 internal_ipv4 expand_ipv6 is_internal_ip require_file require_command validate_numeric validate_numeric_or_default is_valid_number make_state_key validate_env_data_file safe_atomic_mv safe_write_state_file save_state linear_regression; do
+        unset -f "$_restore_fn" 2>/dev/null || true
+    done
+    # shellcheck source=../lib/common.sh
+    source "${SCRIPT_DIR}/lib/common.sh" 2>/dev/null || true
+    echo ""
+    echo "Testing alert severity filters (critical-only / recovery / ignore keys)..."
+
+    local fn_file statedir capture
+    fn_file=$(mktemp)
+    statedir=$(mktemp -d)
+    capture=$(mktemp)
+    {
+        awk '/^warn_digest_add\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh"
+        awk '/^warn_digest_remove\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh"
+        awk '/^flush_warning_digest\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh"
+        awk '/^check_state_change\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/telemon.sh"
+    } > "$fn_file"
+
+    log() { :; }
+    audit_log() { :; }
+    is_valid_number() { [[ "$1" =~ ^[0-9]+$ ]]; }
+    safe_write_state_file() { printf '%s\n' "$2" > "$1" 2>/dev/null; }
+    dispatch_with_retry() { printf '%s\n---\n' "$1" >> "$capture"; return 0; }
+    FAKE_NOW=2000000
+    date() { if [[ "${1:-}" == "+%s" ]]; then printf '%s' "$FAKE_NOW"; else printf '2026-01-01 00:00:00 UTC'; fi; }
+
+    # shellcheck disable=SC1090
+    source "$fn_file"
+
+    declare -A PREV_STATE CURR_STATE PREV_COUNT STATE_DETAIL ALERT_LAST_SENT
+    ALERTS=""
+    CONFIRMATION_COUNT=1
+    ALERT_COOLDOWN_SEC=0
+    FLAP_MAX_TRANSITIONS=0
+    ALERT_WARNINGS_VIA_DIGEST=true
+    WARN_DIGEST_INTERVAL_SEC=3600
+    ALERT_ONLY_CRITICAL=true
+    ALERT_NOTIFY_RECOVERY=false
+    ALERT_IGNORE_KEYS="cpu pred_*"
+    SERVER_LABEL="test"
+    STATE_FILE="${statedir}/state"
+
+    check_state_change "swap" "WARNING" "Swap 45% used"
+    PREV_STATE["swap"]="WARNING"
+    [[ -z "$ALERTS" ]]
+    assert_true "alert filter: WARNING sends nothing when ALERT_ONLY_CRITICAL=true"
+    flush_warning_digest
+    [[ ! -s "$capture" ]]
+    assert_true "alert filter: warning digest is suppressed when ALERT_ONLY_CRITICAL=true"
+
+    ALERTS=""
+    check_state_change "disk_root" "CRITICAL" "Disk 96% full"
+    PREV_STATE["disk_root"]="CRITICAL"
+    PREV_COUNT["disk_root"]=1
+    [[ "$ALERTS" == *"96% full"* ]]
+    assert_true "alert filter: CRITICAL still sends when ALERT_ONLY_CRITICAL=true"
+
+    ALERTS=""
+    check_state_change "disk_root" "OK" "Disk 50% full"
+    PREV_STATE["disk_root"]="OK"
+    [[ -z "$ALERTS" ]]
+    assert_true "alert filter: resolution sends nothing when ALERT_NOTIFY_RECOVERY=false"
+
+    ALERTS=""
+    check_state_change "cpu" "CRITICAL" "CPU 99% busy"
+    PREV_STATE["cpu"]="CRITICAL"
+    [[ -z "$ALERTS" ]]
+    assert_true "alert filter: exact ALERT_IGNORE_KEYS match suppresses notification"
+
+    ALERTS=""
+    check_state_change "predict_disk_root" "WARNING" "Disk fills in 12h"
+    [[ -z "$ALERTS" ]]
+    assert_true "alert filter: glob ALERT_IGNORE_KEYS match suppresses notification"
+
+    [[ "${CURR_STATE[cpu]}" == "CRITICAL" && "${CURR_STATE[predict_disk_root]}" == "WARNING" ]]
+    assert_true "alert filter: suppressed checks still update state"
+
+    ALERTS=""
+    check_state_change "mem" "CRITICAL" "Memory 5% available"
+    [[ "$ALERTS" == *"5% available"* ]]
+    assert_true "alert filter: non-ignored key still sends"
+
+    unset -f log audit_log is_valid_number safe_write_state_file date \
+        dispatch_with_retry check_state_change warn_digest_add warn_digest_remove flush_warning_digest
+    unset ALERTS CONFIRMATION_COUNT ALERT_COOLDOWN_SEC FLAP_MAX_TRANSITIONS \
+        ALERT_WARNINGS_VIA_DIGEST WARN_DIGEST_INTERVAL_SEC ALERT_ONLY_CRITICAL \
+        ALERT_NOTIFY_RECOVERY ALERT_IGNORE_KEYS SERVER_LABEL STATE_FILE \
+        FAKE_NOW PREV_STATE CURR_STATE PREV_COUNT STATE_DETAIL ALERT_LAST_SENT
+    rm -rf "$fn_file" "$statedir" "$capture"
+}
+
 test_regression_lock_stale_age_boundary() {
     # Restore shared helpers a previous test may have unset or overridden (#89)
     local _restore_fn
@@ -8787,6 +8882,7 @@ main() {
     test_regression_alert_hysteresis
     test_regression_flap_guard
     test_regression_warning_digest
+    test_regression_alert_filters
     test_regression_lock_stale_age_boundary
     test_regression_validate_env_security_functional
     test_regression_check_sites_ssrf_guard
